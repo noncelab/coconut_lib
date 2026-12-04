@@ -1943,9 +1943,10 @@ class Psbt {
         }
         utxoList.add(witnessUtxo);
       }
+      bool everyInputVerified = true;
       for (int i = 0; i < inputs.length; i++) {
         if (inputs[i].isFinalized) {
-          _setFinalizedInput(signedTransaction, i);
+          everyInputVerified &= _setFinalizedInput(signedTransaction, i);
         } else if (inputs[i].tapScriptSig != null &&
             inputs[i].tapScriptSig!.isNotEmpty) {
           //Script path spending
@@ -2028,10 +2029,9 @@ class Psbt {
           }
         }
       }
-      final bool everyPrevoutVerifiable =
-          utxoList.every((utxo) => _isVerifiableScript(utxo.scriptPubKey));
-      if (everyPrevoutVerifiable &&
-          !signedTransaction.validateSpend(utxoList)) {
+      // validateSpend checks every input, so it runs only when no finalized
+      // input was copied unverified.
+      if (everyInputVerified && !signedTransaction.validateSpend(utxoList)) {
         throw PsbtException(PsbtErrorCode.invalidTransaction,
             'Finalized PSBT produced an invalid transaction.');
       }
@@ -2043,8 +2043,13 @@ class Psbt {
   }
 
   /// Copies a finalized input's scriptSig and witness into [transaction] and
-  /// verifies them where this library can.
-  void _setFinalizedInput(Transaction transaction, int inputIndex) {
+  /// verifies them where this library can. Returns whether it verified them.
+  ///
+  /// Only a signature proven invalid throws. Anything this library cannot
+  /// check is copied unverified: a finalized input's signature only decides
+  /// whether the transaction is valid, never what our own signatures commit
+  /// to, so an invalid one only makes the transaction fail to broadcast.
+  bool _setFinalizedInput(Transaction transaction, int inputIndex) {
     final PsbtInput input = inputs[inputIndex];
     final TransactionInput txInput = transaction.inputs[inputIndex];
     final String? finalScriptSig = input.finalScriptSig;
@@ -2057,14 +2062,12 @@ class Psbt {
     txInput.witnessList = List<String>.from(input.finalScriptWitness ?? []);
 
     final TransactionOutput? witnessUtxo = input.witnessUtxo;
-    if (witnessUtxo == null) {
-      return;
+    if (witnessUtxo == null ||
+        !_canVerifyWitness(witnessUtxo.scriptPubKey, txInput.witnessList)) {
+      return false;
     }
-    final ScriptPublicKey script = witnessUtxo.scriptPubKey;
     final bool isValid;
-    if (script.isP2wpkh() || script.isP2wsh()) {
-      isValid = transaction.validateEcdsa(inputIndex, witnessUtxo);
-    } else if (script.isP2tr() && txInput.witnessList.length == 1) {
+    if (witnessUtxo.scriptPubKey.isP2tr()) {
       final List<TransactionOutput> utxoList = [];
       for (int i = 0; i < inputs.length; i++) {
         final TransactionOutput? utxo = inputs[i].witnessUtxo;
@@ -2084,20 +2087,56 @@ class Psbt {
             inputIndex: inputIndex, cause: e);
       }
     } else {
-      // Taproot script paths in mixed transactions and wrapped or legacy
-      // scripts are not verified here. An invalid one only makes the
-      // transaction fail to broadcast.
-      return;
+      isValid = transaction.validateEcdsa(inputIndex, witnessUtxo);
     }
     if (!isValid) {
       throw PsbtException(PsbtErrorCode.invalidSignature,
           'Input contains an invalid finalized signature.',
           inputIndex: inputIndex);
     }
+    return true;
   }
 
-  static bool _isVerifiableScript(ScriptPublicKey script) =>
-      script.isP2wpkh() || script.isP2wsh() || script.isP2tr();
+  /// Whether this library can check [witness] spending [script]: P2WPKH and
+  /// k-of-n CHECKMULTISIG P2WSH signed with SIGHASH_ALL, and a Taproot key
+  /// path signed with the default sighash or ALL. Those are the only cases
+  /// [Transaction.validateEcdsa] and [Transaction.validateSchnorr] compute.
+  static bool _canVerifyWitness(ScriptPublicKey script, List<String> witness) {
+    bool isSighashAll(String signature) =>
+        signature.length > 2 && signature.toLowerCase().endsWith('01');
+
+    if (script.isP2wpkh()) {
+      return witness.length == 2 && isSighashAll(witness.first);
+    }
+    if (script.isP2wsh()) {
+      return _isMultisigWitness(witness) &&
+          witness.sublist(1, witness.length - 1).every(isSighashAll);
+    }
+    if (script.isP2tr()) {
+      // A single item is a key-path spend without an annex: 64 bytes for
+      // the default sighash, 65 with the sighash byte appended.
+      return witness.length == 1 &&
+          (witness.first.length == 128 ||
+              (witness.first.length == 130 && isSighashAll(witness.first)));
+    }
+    return false;
+  }
+
+  /// Whether [witness] spends a k-of-n CHECKMULTISIG witness script, the only
+  /// P2WSH layout [Transaction.validateEcdsa] understands.
+  static bool _isMultisigWitness(List<String> witness) {
+    if (witness.length < 3) return false;
+    final String script = witness.last.toLowerCase();
+    if (script.length < 6) return false;
+    bool isSmallNumber(String byte) {
+      final int value = int.parse(byte, radix: 16);
+      return value >= 0x51 && value <= 0x60;
+    }
+
+    return isSmallNumber(script.substring(0, 2)) &&
+        isSmallNumber(script.substring(script.length - 4, script.length - 2)) &&
+        script.endsWith('ae');
+  }
 
   /// Verifies [signature] for [publicKey] against the selected input sighash.
   ///

@@ -508,6 +508,95 @@ void main() {
               .having((e) => e.inputIndex, 'inputIndex', 1)));
     });
 
+    test('copies a foreign single-key P2WSH witness it cannot verify', () {
+      final Psbt psbt = signedProposal();
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final String pubkey = '02${'11' * 32}';
+      final String witnessScript = '21${pubkey}ac';
+      final String signature = '30${'22' * 70}01';
+      final TransactionOutput p2wshUtxo = TransactionOutput.parse(
+          '${Codec.encodeHex(Converter.intToLittleEndianBytes(100000, 8))}'
+          '220020${Hash.sha256fromHex(witnessScript)}');
+      keyMap['inputs'][1]['01'] = p2wshUtxo.serialize();
+      keyMap['inputs'][1]['08'] =
+          PayjoinFixture.serializeWitness([signature, witnessScript]);
+
+      final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
+          .getSignedTransaction(AddressType.p2wpkh);
+
+      expect(tx.inputs[1].witnessList, [signature, witnessScript]);
+    });
+
+    test('still rejects an invalid foreign P2WPKH witness', () {
+      final Psbt psbt = signedProposal();
+      final List<String> witness = psbt.inputs[1].finalScriptWitness!;
+      final String signature = witness.first;
+      // Change a byte inside r, keeping the DER encoding.
+      final String forged = signature.replaceRange(
+          20, 22, signature.substring(20, 22) == '00' ? '01' : '00');
+      psbt.toKeyMap()['inputs'][1]['08'] =
+          PayjoinFixture.serializeWitness([forged, witness.last]);
+
+      expect(
+          () => Psbt.fromMap(psbt.toKeyMap())
+              .getSignedTransaction(AddressType.p2wpkh),
+          throwsA(isA<PsbtException>()
+              .having((e) => e.code, 'code', PsbtErrorCode.invalidSignature)
+              .having((e) => e.inputIndex, 'inputIndex', 1)));
+    });
+
+    test('copies a foreign P2WPKH witness signed with another sighash', () {
+      final Psbt psbt = signedProposal();
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final List<String> witness = psbt.inputs[1].finalScriptWitness!;
+      // Not valid for the SIGHASH_ALL digest, the only one checked here.
+      final String forged = witness.first.replaceRange(
+          20, 22, witness.first.substring(20, 22) == '00' ? '01' : '00');
+      final String signature = '${forged.substring(0, forged.length - 2)}83';
+      keyMap['inputs'][1]['08'] =
+          PayjoinFixture.serializeWitness([signature, witness.last]);
+
+      final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
+          .getSignedTransaction(AddressType.p2wpkh);
+
+      expect(tx.inputs[1].witnessList, [signature, witness.last]);
+    });
+
+    test('copies a foreign multisig P2WSH witness signed with another sighash',
+        () {
+      final Psbt psbt = signedProposal();
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final String witnessScript = '5121${'02${'11' * 32}'}51ae';
+      final String signature = '30${'22' * 70}83';
+      keyMap['inputs'][1]['01'] = TransactionOutput.parse(
+              '${Codec.encodeHex(Converter.intToLittleEndianBytes(100000, 8))}'
+              '220020${Hash.sha256fromHex(witnessScript)}')
+          .serialize();
+      keyMap['inputs'][1]['08'] =
+          PayjoinFixture.serializeWitness(['', signature, witnessScript]);
+
+      final Psbt proposal = Psbt.parse(Psbt.fromMap(keyMap).serialize());
+
+      final Transaction tx = proposal.getSignedTransaction(AddressType.p2wpkh);
+
+      expect(tx.inputs[1].witnessList, proposal.inputs[1].finalScriptWitness);
+      expect(tx.inputs[1].witnessList.skip(1), [signature, witnessScript]);
+    });
+
+    test('copies a foreign Taproot signature with another sighash', () {
+      final Psbt psbt = signedProposal(
+          foreignSigner: PayjoinFixture.taprootCounterpartyVault());
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final String signature =
+          '${psbt.inputs[1].finalScriptWitness!.single.substring(0, 128)}83';
+      keyMap['inputs'][1]['08'] = PayjoinFixture.serializeWitness([signature]);
+
+      final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
+          .getSignedTransaction(AddressType.p2wpkh);
+
+      expect(tx.inputs[1].witnessList, [signature]);
+    });
+
     test('writes a foreign final scriptSig', () {
       final Psbt psbt = signedProposal();
       final Map<String, dynamic> keyMap = psbt.toKeyMap();
@@ -725,6 +814,40 @@ void main() {
       expect(signed.inputs[1].tapKeySig, isNull);
       expect(signed.inputs[1].finalScriptWitness,
           psbt.inputs[1].finalScriptWitness);
+    });
+
+    test('extracts beside a foreign single-key P2WSH input', () {
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final String witnessScript = '21${'02${'11' * 32}'}ac';
+      final String signature = '30${'22' * 70}01';
+      keyMap['inputs'][1]['01'] = TransactionOutput.parse(
+              '${Codec.encodeHex(Converter.intToLittleEndianBytes(100000, 8))}'
+              '220020${Hash.sha256fromHex(witnessScript)}')
+          .serialize();
+      keyMap['inputs'][1]['08'] =
+          PayjoinFixture.serializeWitness([signature, witnessScript]);
+      final Psbt signed = Psbt.parse(taproot.addSignatureToPsbt(
+          Psbt.fromMap(keyMap).serialize(),
+          allowFinalizedForeignInputs: true));
+
+      final Transaction tx = signed.getSignedTransaction(AddressType.p2tr);
+
+      expect(tx.inputs[1].witnessList, [signature, witnessScript]);
+    });
+
+    test('extracts beside a foreign signature with another sighash', () {
+      final Psbt signed = Psbt.parse(taproot.addSignatureToPsbt(
+          psbt.serialize(),
+          allowFinalizedForeignInputs: true));
+      final Map<String, dynamic> keyMap = signed.toKeyMap();
+      final String signature =
+          '${signed.inputs[1].finalScriptWitness!.single.substring(0, 128)}83';
+      keyMap['inputs'][1]['08'] = PayjoinFixture.serializeWitness([signature]);
+
+      final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
+          .getSignedTransaction(AddressType.p2tr);
+
+      expect(tx.inputs[1].witnessList, [signature]);
     });
   });
 }
