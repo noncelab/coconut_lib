@@ -40,6 +40,87 @@ void main() {
     test('skips a leading foreign input', () {
       expect(PayjoinFixture.receiverProposal().addressType, AddressType.p2wpkh);
     });
+
+    // A fresh copy: toKeyMap returns the PSBT's own map.
+    Map<String, dynamic> keyMapOf(Psbt psbt) =>
+        Psbt.parse(psbt.serialize()).toKeyMap();
+    Psbt rebuild(Map<String, dynamic> keyMap) =>
+        Psbt.parse(Psbt.fromMap(keyMap).serialize());
+
+    test('prefers an unfinalized input over a finalized one with derivations',
+        () {
+      // Give the finalized leading input a Taproot derivation, as another
+      // signer's metadata may leave it, ahead of our unfinalized P2WPKH input.
+      final TaprootVault taproot = WalletFixture.p2trKeyPathVault();
+      final Map<String, String> taprootInput = Map<String, String>.from(
+          Psbt.fromTransaction(
+                  Transaction.forSinglePayment(
+                      [PayjoinFixture.ownedUtxo(taproot, 0)],
+                      UtxoFixture.receiveAddress,
+                      '${taproot.derivationPath}/1/0',
+                      1000,
+                      1,
+                      taproot),
+                  taproot)
+              .toKeyMap()['inputs'][0]);
+      final Map<String, dynamic> keyMap =
+          keyMapOf(PayjoinFixture.receiverProposal());
+      (keyMap['inputs'][0] as Map<String, String>).addAll({
+        for (final MapEntry<String, String> entry in taprootInput.entries)
+          if (entry.key.startsWith('16')) entry.key: entry.value
+      });
+      final Psbt psbt = rebuild(keyMap);
+
+      expect(psbt.inputs[0].isFinalized, isTrue);
+      expect(psbt.inputs[0].tapBip32Derivation, isNotNull);
+      expect(psbt.inputs[2].isFinalized, isFalse);
+      expect(psbt.addressType, AddressType.p2wpkh);
+    });
+
+    test('falls back to a finalized input when every input is finalized', () {
+      final Map<String, dynamic> keyMap =
+          keyMapOf(PayjoinFixture.receiverProposal());
+      keyMap['inputs'][2]['08'] = keyMap['inputs'][0]['08'];
+      final Psbt psbt = rebuild(keyMap);
+
+      expect(psbt.inputs.every((input) => input.isFinalized), isTrue);
+      expect(psbt.addressType, AddressType.p2wpkh);
+    });
+
+    test('is null when no input carries derivations', () {
+      final Map<String, dynamic> keyMap =
+          keyMapOf(PayjoinFixture.receiverProposal());
+      (keyMap['inputs'][2] as Map<String, String>)
+          .removeWhere((key, _) => key.startsWith('06'));
+      final Psbt psbt = rebuild(keyMap);
+
+      expect(psbt.inputs[2].bip32Derivation, isNull);
+      expect(psbt.addressType, isNull);
+    });
+
+    test('reads a Taproot input behind a foreign P2WPKH input', () {
+      final TaprootVault taproot = WalletFixture.p2trKeyPathVault();
+      final Psbt psbt = PayjoinFixture.build(taproot,
+          inputs: [
+            PayjoinFixture.foreignInput(PayjoinFixture.counterpartyVault(), 0),
+            OwnedInput(PayjoinFixture.ownedUtxo(taproot, 0)),
+          ],
+          outputs: [
+            OwnedOutput(150000, '${taproot.derivationPath}/0/3'),
+            ForeignOutput(49000, UtxoFixture.receiveAddress),
+          ],
+          globalsFrom: taproot);
+
+      expect(psbt.inputs[0].bip32Derivation, isNull);
+      expect(psbt.addressType, AddressType.p2tr);
+    });
+
+    test('throws when there are no inputs', () {
+      final Psbt psbt = rebuild(keyMapOf(PayjoinFixture.receiverProposal()));
+      psbt.inputs.clear();
+
+      expect(() => psbt.addressType, throwsException);
+    });
   });
 
   group('hasPublicKeyInPsbt', () {
@@ -196,6 +277,29 @@ void main() {
           () => vault.addSignatureToPsbt(psbt), throwsA(isA<PsbtException>()));
       expect(() => vault.keyStore.addSignatureToPsbt(psbt, AddressType.p2wpkh),
           throwsA(isA<PsbtException>()));
+    });
+
+    test('validates but does not sign a finalized input that names our key',
+        () {
+      final Map<String, dynamic> keyMap =
+          PayjoinFixture.senderProposal().toKeyMap();
+      keyMap['inputs'][0]['08'] = keyMap['inputs'][1]['08'];
+      final Psbt psbt = Psbt.parse(Psbt.fromMap(keyMap).serialize());
+
+      expect(psbt.inputs[0].isFinalized, isTrue);
+      expect(psbt.inputs[0].bip32Derivation, isNotNull);
+      expect(
+          () => psbt.validateSingleSignaturePolicy(vault,
+              allowFinalizedForeignInputs: true),
+          returnsNormally);
+
+      final Psbt signed = Psbt.parse(vault.addSignatureToPsbt(psbt.serialize(),
+          allowFinalizedForeignInputs: true));
+
+      expect(signed.inputs[0].partialSig, isEmpty);
+      expect(signed.inputs[0].finalScriptWitness,
+          psbt.inputs[0].finalScriptWitness);
+      expect(signed.inputs[2].partialSig, hasLength(1));
     });
 
     for (final (String name, Psbt Function() build, List<int> owned) in [
@@ -375,6 +479,136 @@ void main() {
       expect(finalized.inputs[1].witnessScript, isNull);
       expect(finalized.toKeyMap()['inputs'][0], psbt.toKeyMap()['inputs'][0]);
       expect(_spendIsValid(finalized), isTrue);
+    });
+
+    Psbt reparse(Map<String, dynamic> keyMap) =>
+        Psbt.parse(Psbt.fromMap(keyMap).serialize());
+
+    // A signed P2WSH multisig PSBT: input 0 is the counterparty's, input 1 ours.
+    Psbt signedMultisig(MultisignatureVault multisig) {
+      final Psbt psbt = PayjoinFixture.build(multisig, inputs: [
+        PayjoinFixture.foreignInput(PayjoinFixture.counterpartyVault(), 0),
+        OwnedInput(PayjoinFixture.ownedUtxo(multisig, 0)),
+      ], outputs: [
+        OwnedOutput(150000, '${multisig.derivationPath}/0/3'),
+        ForeignOutput(49000, UtxoFixture.receiveAddress),
+      ]);
+      return Psbt.parse(multisig.addSignatureToPsbt(psbt.serialize(),
+          allowFinalizedForeignInputs: true));
+    }
+
+    Matcher failsWith(PsbtErrorCode code, int inputIndex) =>
+        throwsA(isA<PsbtException>()
+            .having((e) => e.code, 'code', code)
+            .having((e) => e.inputIndex, 'inputIndex', inputIndex));
+
+    test('rejects a multisig input short of signatures', () {
+      final MultisignatureVault multisig = WalletFixture.p2wshVault();
+      final Map<String, dynamic> keyMap = signedMultisig(multisig).toKeyMap();
+      final Map<String, dynamic> input = keyMap['inputs'][1];
+      expect(input.keys.where((key) => key.startsWith('02')), hasLength(2));
+      input.remove(input.keys.firstWhere((key) => key.startsWith('02')));
+      final Psbt psbt = reparse(keyMap);
+      final String before = psbt.serialize();
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.insufficientSignatures, 1));
+      expect(psbt.serialize(), before);
+    });
+
+    test('rejects an invalid multisig signature', () {
+      final MultisignatureVault multisig = WalletFixture.p2wshVault();
+      final Map<String, dynamic> keyMap = signedMultisig(multisig).toKeyMap();
+      final Map<String, dynamic> input = keyMap['inputs'][1];
+      final List<String> keys =
+          input.keys.where((key) => key.startsWith('02')).toList();
+      // Each signature under the other key: well-formed, wrong for its key.
+      final dynamic first = input[keys[0]];
+      input[keys[0]] = input[keys[1]];
+      input[keys[1]] = first;
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.invalidSignature, 1));
+    });
+
+    test('rejects a multisig input without its witness script', () {
+      final MultisignatureVault multisig = WalletFixture.p2wshVault();
+      final Map<String, dynamic> keyMap = signedMultisig(multisig).toKeyMap();
+      (keyMap['inputs'][1] as Map<String, dynamic>).remove('05');
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.missingMetadata, 1));
+    });
+
+    test('rejects a witness UTXO that does not commit to the witness script',
+        () {
+      final MultisignatureVault multisig = WalletFixture.p2wshVault();
+      final Psbt signed = signedMultisig(multisig);
+      final Map<String, dynamic> keyMap = signed.toKeyMap();
+      final String amount = Codec.encodeHex(Converter.intToLittleEndianBytes(
+          signed.inputs[1].witnessUtxo!.amount, 8));
+      keyMap['inputs'][1]['01'] =
+          TransactionOutput.parse('${amount}220020${'ab' * 32}').serialize();
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.utxoMismatch, 1));
+    });
+
+    test('rejects an input without its witness UTXO', () {
+      final Map<String, dynamic> keyMap = sign(original).toKeyMap();
+      (keyMap['inputs'][0] as Map<String, dynamic>).remove('01');
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.missingMetadata, 0));
+    });
+
+    test('rejects a signature that is not SIGHASH_ALL', () {
+      final Map<String, dynamic> keyMap = sign(original).toKeyMap();
+      final Map<String, dynamic> input = keyMap['inputs'][0];
+      final String key = input.keys.firstWhere((key) => key.startsWith('02'));
+      final String signature = input[key];
+      // Same signature, sighash byte changed: ALL (01) to NONE (02).
+      input[key] = '${signature.substring(0, signature.length - 2)}02';
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.invalidSignature, 0));
+    });
+
+    test('rejects an input signed by another key', () {
+      final Map<String, dynamic> keyMap = sign(original).toKeyMap();
+      final Map<String, dynamic> input = keyMap['inputs'][0];
+      final String key = input.keys.firstWhere((key) => key.startsWith('02'));
+      final String otherKey = PayjoinFixture.counterpartyVault()
+          .keyStore
+          .getPublicKey(0, isChange: false);
+      input['02$otherKey'] = input.remove(key);
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(),
+          failsWith(PsbtErrorCode.insufficientSignatures, 0));
+    });
+
+    test('does not finalize an input that is neither P2WPKH nor P2WSH', () {
+      final Map<String, dynamic> keyMap = sign(original).toKeyMap();
+      final String amount = Codec.encodeHex(Converter.intToLittleEndianBytes(
+          original.inputs[0].witnessUtxo!.amount, 8));
+      keyMap['inputs'][0]['01'] =
+          TransactionOutput.parse('${amount}1976a914${'11' * 20}88ac')
+              .serialize();
+      final Psbt psbt = reparse(keyMap);
+
+      expect(() => psbt.finalizeInputs(), throwsUnsupportedError);
+    });
+
+    test('finalizing twice changes nothing the second time', () {
+      final String once = sign(original).finalizeInputs().serialize();
+
+      expect(Psbt.parse(once).finalizeInputs().serialize(), once);
     });
 
     test('does not finalize Taproot inputs', () {
@@ -752,6 +986,63 @@ void main() {
           isTrue);
     });
 
+    test('checks a finalized input that claims our fingerprint', () {
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final String forgedKey = PayjoinFixture.counterpartyVault()
+          .keyStore
+          .getPublicKey(0, isChange: false);
+      final String ourDerivation = (keyMap['inputs'][1] as Map<String, dynamic>)
+          .entries
+          .firstWhere((entry) => entry.key.startsWith('06'))
+          .value;
+      keyMap['inputs'][0]['06$forgedKey'] = ourDerivation;
+
+      // The forged input counts as ours, so it is checked like ours and fails
+      // (here already on its type, which has no witness script).
+      final Psbt forged = Psbt.fromMap(keyMap);
+
+      expect(
+          () => forged.validateMultisignaturePolicy(multisig,
+              allowFinalizedForeignInputs: true),
+          throwsA(isA<PsbtException>()));
+      expect(forged.matchesVault(multisig, allowFinalizedForeignInputs: true),
+          isFalse);
+    });
+
+    test('requires at least one owned input', () {
+      final SingleSignatureVault counterparty =
+          PayjoinFixture.counterpartyVault();
+      final Psbt foreignOnly = PayjoinFixture.build(multisig,
+          inputs: [
+            PayjoinFixture.foreignInput(counterparty, 0),
+            PayjoinFixture.foreignInput(counterparty, 1),
+          ],
+          outputs: [OwnedOutput(150000, '${multisig.derivationPath}/0/3')],
+          globalsFrom: multisig);
+
+      expect(
+          () => foreignOnly.validateMultisignaturePolicy(multisig,
+              allowFinalizedForeignInputs: true),
+          throwsA(isA<PsbtException>()));
+      expect(
+          foreignOnly.matchesVault(multisig, allowFinalizedForeignInputs: true),
+          isFalse);
+    });
+
+    test('ignores the global xpubs when allowed', () {
+      // Only our input, but the PSBT carries another wallet's global xpub.
+      final Psbt otherGlobals = PayjoinFixture.build(multisig,
+          inputs: [OwnedInput(PayjoinFixture.ownedUtxo(multisig, 0))],
+          outputs: [OwnedOutput(150000, '${multisig.derivationPath}/0/3')],
+          globalsFrom: PayjoinFixture.counterpartyVault());
+
+      expect(otherGlobals.matchesVault(multisig), isFalse);
+      expect(
+          otherGlobals.matchesVault(multisig,
+              allowFinalizedForeignInputs: true),
+          isTrue);
+    });
+
     test('signs only our inputs', () {
       expect(() => multisig.addSignatureToPsbt(psbt.serialize()),
           throwsA(isA<PsbtException>()));
@@ -786,6 +1077,58 @@ void main() {
     test('accepts finalized foreign inputs only when allowed', () {
       expect(psbt.matchesVault(taproot), isFalse);
       expect(psbt.matchesVault(taproot, allowFinalizedForeignInputs: true),
+          isTrue);
+    });
+
+    test('checks a finalized input that claims our fingerprint', () {
+      final Map<String, dynamic> keyMap = psbt.toKeyMap();
+      final String forgedKey = PayjoinFixture.taprootCounterpartyVault()
+          .keyStoreList
+          .single
+          .getPublicKey(0, isChange: false, isXOnly: true);
+      final MapEntry<String, dynamic> ourDerivation =
+          (keyMap['inputs'][0] as Map<String, dynamic>)
+              .entries
+              .firstWhere((entry) => entry.key.startsWith('16'));
+      keyMap['inputs'][1]['16$forgedKey'] = ourDerivation.value;
+
+      expect(
+          () => Psbt.fromMap(keyMap).validateTaprootPolicy(taproot,
+              allowFinalizedForeignInputs: true),
+          throwsA(isA<PsbtException>()
+              .having((e) => e.inputIndex, 'inputIndex', 1)));
+    });
+
+    test('requires at least one owned input', () {
+      final TaprootVault counterparty =
+          PayjoinFixture.taprootCounterpartyVault();
+      final Psbt foreignOnly = PayjoinFixture.build(taproot,
+          inputs: [
+            PayjoinFixture.foreignInput(counterparty, 0),
+            PayjoinFixture.foreignInput(counterparty, 1),
+          ],
+          outputs: [OwnedOutput(150000, '${taproot.derivationPath}/0/3')],
+          globalsFrom: taproot);
+
+      expect(
+          () => foreignOnly.validateTaprootPolicy(taproot,
+              allowFinalizedForeignInputs: true),
+          throwsA(isA<PsbtException>()));
+      expect(
+          foreignOnly.matchesVault(taproot, allowFinalizedForeignInputs: true),
+          isFalse);
+    });
+
+    test('ignores the global xpubs when allowed', () {
+      // Only our input, but the PSBT carries another wallet's global xpub.
+      final Psbt otherGlobals = PayjoinFixture.build(taproot,
+          inputs: [OwnedInput(PayjoinFixture.ownedUtxo(taproot, 0))],
+          outputs: [OwnedOutput(150000, '${taproot.derivationPath}/0/3')],
+          globalsFrom: PayjoinFixture.taprootCounterpartyVault());
+
+      expect(otherGlobals.matchesVault(taproot), isFalse);
+      expect(
+          otherGlobals.matchesVault(taproot, allowFinalizedForeignInputs: true),
           isTrue);
     });
 
