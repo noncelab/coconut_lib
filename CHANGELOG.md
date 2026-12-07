@@ -1,3 +1,39 @@
+## 1.1.7
+
+- Support payjoin (BIP 77/78) PSBTs, in which the counterparty adds finalized
+  inputs that carry no derivation of ours. Nothing changes unless a caller
+  opts in; the default behavior of every existing method is as before
+- Add `allowFinalizedForeignInputs` (default `false`) to `Psbt.matchesVault`,
+  `Psbt.validateSingleSignaturePolicy`, `Psbt.validateMultisignaturePolicy`,
+  `Psbt.validateTaprootPolicy`, `WalletBase.addSignatureToPsbt` and
+  `KeyStore.addSignatureToPsbt`. With it, finalized inputs that carry none of
+  the vault's fingerprints are skipped, while at least one input must still be
+  ours and a finalized input that claims our fingerprint is checked like any
+  other. Signing only ever touches our inputs
+- Add `getSignedTransaction(allowFinalizedInputs: ...)` (default `false`). By
+  default a finalized input is still rejected with `insufficientSignatures`.
+  With it, the input's final scriptSig and witness are copied and verified for
+  P2WPKH, multisig P2WSH and Taproot key-path spends signed with SIGHASH_ALL
+  (or the Taproot default); any other finalized input is copied unverified,
+  and `validateSpend` is then skipped for Taproot, so the caller trusts
+  whoever finalized it
+- Add `Psbt.finalizeInputs({keepDerivations})` to turn the partial signatures
+  of P2WPKH and P2WSH inputs into final witnesses, checking each signature
+  first and leaving the PSBT unchanged on failure. Taproot inputs are not
+  supported yet. Keep the derivations on a payjoin Original, so the receiver's
+  proposal still matches the vault
+- Add `Psbt.netAmount(vault)`, our outputs minus our inputs, which ignores the
+  amounts that foreign inputs claim, and `PsbtInput.isFinalized`. `PsbtInput`
+  now parses the final scriptSig (key `07`)
+- `Psbt.addressType` reads the first input that is not finalized instead of
+  the first input, and `KeyStore.hasPublicKeyInPsbt` scans the derivations of
+  every input; it returns `false` rather than throwing when the first input
+  has none, and throws `missingMetadata` only when no input has any
+- A missing witness UTXO now makes `Psbt.fee` throw `PsbtException` with
+  `missingMetadata` and the input index, where it threw a plain `Exception`;
+  `KeyStore.addSignatureToPsbt` throws the same for an input that lacks a
+  derivation or a witness UTXO
+
 ## 1.1.6
 
 - Parse transactions in linear time: `Transaction.parse` re-encoded the rest of
