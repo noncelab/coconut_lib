@@ -1870,18 +1870,24 @@ class Psbt {
   /// Get the transaction if all inputs are signed.
   ///
   /// [addressType] is the type of the inputs this PSBT signs with partial
-  /// signatures. Inputs that are already finalized, including a payjoin
-  /// counterparty's of any type, are copied from their final scriptSig and
-  /// witness. Their signatures are verified for P2WPKH, P2WSH and Taproot
-  /// key-path prevouts; other finalized inputs are copied unverified.
-  Transaction getSignedTransaction(AddressType addressType) {
+  /// signatures.
+  ///
+  /// By default every input must carry the partial signatures of this PSBT's
+  /// signers, so a finalized input without them is rejected. With
+  /// [allowFinalizedInputs], an input that is already finalized, including a
+  /// payjoin counterparty's of any type, is copied from its final scriptSig
+  /// and witness instead. Those signatures are verified for P2WPKH, P2WSH and
+  /// Taproot key-path prevouts; other finalized inputs are copied unverified,
+  /// so the caller is trusting whoever finalized them.
+  Transaction getSignedTransaction(AddressType addressType,
+      {bool allowFinalizedInputs = false}) {
     Transaction signedTransaction =
         Transaction.parseUnsignedTransaction(unsignedTransaction!.serialize());
     signedTransaction._isSegwit = addressType.isSegwit;
     //p2wsh multisig
     if (addressType == AddressType.p2wsh) {
       for (int i = 0; i < inputs.length; i++) {
-        if (inputs[i].isFinalized) {
+        if (allowFinalizedInputs && inputs[i].isFinalized) {
           _setFinalizedInput(signedTransaction, i);
           continue;
         }
@@ -1924,7 +1930,7 @@ class Psbt {
                 'Input contains an invalid signature.',
                 inputIndex: i);
           }
-        } else if (inputs[i].isFinalized) {
+        } else if (allowFinalizedInputs && inputs[i].isFinalized) {
           _setFinalizedInput(signedTransaction, i);
         } else {
           throw PsbtException(PsbtErrorCode.insufficientSignatures,
@@ -1945,7 +1951,7 @@ class Psbt {
       }
       bool everyInputVerified = true;
       for (int i = 0; i < inputs.length; i++) {
-        if (inputs[i].isFinalized) {
+        if (allowFinalizedInputs && inputs[i].isFinalized) {
           everyInputVerified &= _setFinalizedInput(signedTransaction, i);
         } else if (inputs[i].tapScriptSig != null &&
             inputs[i].tapScriptSig!.isNotEmpty) {

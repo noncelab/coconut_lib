@@ -910,7 +910,8 @@ void main() {
               allowFinalizedForeignInputs: true));
 
       void expectValidExtraction(Psbt psbt, AddressType addressType) {
-        final Transaction tx = psbt.getSignedTransaction(addressType);
+        final Transaction tx =
+            psbt.getSignedTransaction(addressType, allowFinalizedInputs: true);
         expect(
             tx.validateSpend(
                 psbt.inputs.map((input) => input.witnessUtxo!).toList()),
@@ -921,6 +922,37 @@ void main() {
           }
         }
       }
+
+      test('payjoin: rejects a finalized input by default', () {
+        Matcher rejectedAt(int inputIndex) => throwsA(isA<PsbtException>()
+            .having((e) => e.code, 'code', PsbtErrorCode.insufficientSignatures)
+            .having((e) => e.inputIndex, 'inputIndex', inputIndex));
+
+        final Psbt p2wpkh = Psbt.parse(vault.addSignatureToPsbt(
+            PayjoinFixture.senderProposal().serialize(),
+            allowFinalizedForeignInputs: true));
+        expect(() => p2wpkh.getSignedTransaction(AddressType.p2wpkh),
+            rejectedAt(1));
+        expect(
+            () => p2wpkh
+                .finalizeInputs()
+                .getSignedTransaction(AddressType.p2wpkh),
+            rejectedAt(0));
+
+        final MultisignatureVault multisig = WalletFixture.p2wshVault();
+        final Psbt p2wsh = Psbt.parse(multisig.addSignatureToPsbt(
+            _payjoinMultisigProposal(multisig).serialize(),
+            allowFinalizedForeignInputs: true));
+        expect(
+            () => p2wsh.getSignedTransaction(AddressType.p2wsh), rejectedAt(0));
+
+        final TaprootVault taproot = WalletFixture.p2trKeyPathVault();
+        final Psbt p2tr = Psbt.parse(taproot.addSignatureToPsbt(
+            _payjoinTaprootProposal(taproot).serialize(),
+            allowFinalizedForeignInputs: true));
+        expect(
+            () => p2tr.getSignedTransaction(AddressType.p2tr), rejectedAt(1));
+      });
 
       test('payjoin: extracts our inputs beside a foreign P2WPKH input', () {
         expectValidExtraction(signedProposal(), AddressType.p2wpkh);
@@ -949,8 +981,9 @@ void main() {
             PayjoinFixture.serializeWitness([forged]);
 
         expect(
-            () => Psbt.fromMap(psbt.toKeyMap())
-                .getSignedTransaction(AddressType.p2wpkh),
+            () => Psbt.fromMap(psbt.toKeyMap()).getSignedTransaction(
+                AddressType.p2wpkh,
+                allowFinalizedInputs: true),
             throwsA(isA<PsbtException>()
                 .having((e) => e.code, 'code', PsbtErrorCode.invalidSignature)
                 .having((e) => e.inputIndex, 'inputIndex', 1)));
@@ -972,7 +1005,8 @@ void main() {
             PayjoinFixture.serializeWitness([signature, witnessScript]);
 
         final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
-            .getSignedTransaction(AddressType.p2wpkh);
+            .getSignedTransaction(AddressType.p2wpkh,
+                allowFinalizedInputs: true);
 
         expect(tx.inputs[1].witnessList, [signature, witnessScript]);
       });
@@ -988,8 +1022,9 @@ void main() {
             PayjoinFixture.serializeWitness([forged, witness.last]);
 
         expect(
-            () => Psbt.fromMap(psbt.toKeyMap())
-                .getSignedTransaction(AddressType.p2wpkh),
+            () => Psbt.fromMap(psbt.toKeyMap()).getSignedTransaction(
+                AddressType.p2wpkh,
+                allowFinalizedInputs: true),
             throwsA(isA<PsbtException>()
                 .having((e) => e.code, 'code', PsbtErrorCode.invalidSignature)
                 .having((e) => e.inputIndex, 'inputIndex', 1)));
@@ -1009,7 +1044,8 @@ void main() {
             PayjoinFixture.serializeWitness([signature, witness.last]);
 
         final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
-            .getSignedTransaction(AddressType.p2wpkh);
+            .getSignedTransaction(AddressType.p2wpkh,
+                allowFinalizedInputs: true);
 
         expect(tx.inputs[1].witnessList, [signature, witness.last]);
       });
@@ -1030,8 +1066,8 @@ void main() {
 
         final Psbt proposal = Psbt.parse(Psbt.fromMap(keyMap).serialize());
 
-        final Transaction tx =
-            proposal.getSignedTransaction(AddressType.p2wpkh);
+        final Transaction tx = proposal.getSignedTransaction(AddressType.p2wpkh,
+            allowFinalizedInputs: true);
 
         expect(tx.inputs[1].witnessList, proposal.inputs[1].finalScriptWitness);
         expect(tx.inputs[1].witnessList.skip(1), [signature, witnessScript]);
@@ -1048,7 +1084,8 @@ void main() {
             PayjoinFixture.serializeWitness([signature]);
 
         final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
-            .getSignedTransaction(AddressType.p2wpkh);
+            .getSignedTransaction(AddressType.p2wpkh,
+                allowFinalizedInputs: true);
 
         expect(tx.inputs[1].witnessList, [signature]);
       });
@@ -1066,7 +1103,8 @@ void main() {
         keyMap['inputs'][1]['07'] = '16$redeemScript';
 
         final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
-            .getSignedTransaction(AddressType.p2wpkh);
+            .getSignedTransaction(AddressType.p2wpkh,
+                allowFinalizedInputs: true);
 
         expect(tx.inputs[1].scriptSig.rawSerialize(), '16$redeemScript');
         expect(tx.inputs[1].witnessList, psbt.inputs[1].finalScriptWitness);
@@ -1126,7 +1164,8 @@ void main() {
             Psbt.fromMap(keyMap).serialize(),
             allowFinalizedForeignInputs: true));
 
-        final Transaction tx = signed.getSignedTransaction(AddressType.p2tr);
+        final Transaction tx = signed.getSignedTransaction(AddressType.p2tr,
+            allowFinalizedInputs: true);
 
         expect(tx.inputs[1].witnessList, [signature, witnessScript]);
       });
@@ -1145,7 +1184,7 @@ void main() {
             PayjoinFixture.serializeWitness([signature]);
 
         final Transaction tx = Psbt.parse(Psbt.fromMap(keyMap).serialize())
-            .getSignedTransaction(AddressType.p2tr);
+            .getSignedTransaction(AddressType.p2tr, allowFinalizedInputs: true);
 
         expect(tx.inputs[1].witnessList, [signature]);
       });
@@ -1855,8 +1894,9 @@ void main() {
 
           test('payjoin: signs, finalizes and extracts the sender side', () {
             // The Original is a broadcastable fallback on its own.
-            final Transaction fallback =
-                original.getSignedTransaction(vault.addressType);
+            final Transaction fallback = original.getSignedTransaction(
+                vault.addressType,
+                allowFinalizedInputs: true);
             expect(
                 fallback.validateSpend(original.inputs
                     .map((input) => input.witnessUtxo!)
@@ -1879,8 +1919,9 @@ void main() {
                 allowFinalizedForeignInputs: true));
             final Psbt finalized =
                 Psbt.parse(signed.finalizeInputs().serialize());
-            final Transaction payjoin =
-                finalized.getSignedTransaction(vault.addressType);
+            final Transaction payjoin = finalized.getSignedTransaction(
+                vault.addressType,
+                allowFinalizedInputs: true);
 
             expect(payjoin.inputs, hasLength(3));
             expect(payjoin.inputs[1].witnessList,
